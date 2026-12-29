@@ -24,10 +24,12 @@ async function start(){
   members=await run(sb.from('members').select('*').order('slot'));
   if(!members.length)return gate(true);
   cats=await run(sb.from('categories').select('*').eq('archived',false).order('name'));
-  channel??=sb.channel('tx').on('postgres_changes',{event:'*',schema:'public',table:'transactions'},load).subscribe();
+  channel??=sb.channel('tx').on('postgres_changes',{event:'*',schema:'public'},load).subscribe();
   await load();
 }
 async function load(){
+  await sb.rpc('generate_occurrences');
+  [rules,occ,goals,contribs]=await Promise.all(['recurring_rules','occurrences','goals','contributions'].map(t=>run(sb.from(t).select('*').order(t==='occurrences'?'due_date':t==='contributions'?'date':'start_date'))));
   tx=await run(sb.from('transactions').select('*').gte('date',shift(month,-1)+'-01').lt('date',shift(month,1)+'-01')
     .order('date',{ascending:false}).order('created_at',{ascending:false}));
   render();
@@ -52,6 +54,60 @@ const list=(l,empty)=>l.length?`<div class="list">${l.map(t=>`<div class="row" $
 const filtered=()=>list(mine(month).filter(t=>(t.description+' '+cat(t.category_id)).toLowerCase().includes(q.toLowerCase())),'Nenhum lançamento.');
 const picker=()=>`<input class="f" id="mes" type="month" value="${month}">`;
 
+const br=d=>d.split('-').reverse().join('/');
+let rules=[],occ=[],goals=[],contribs=[],ours=false,submit,target;
+function goalCard(g){
+  const c=contribs.filter(x=>x.goal_id===g.id),total=c.reduce((t,x)=>t+x.amount_cents,0),left=Math.max(g.target_cents-total,0),pct=Math.min(100,Math.round(total/g.target_cents*100));
+  let pace='';
+  if(left&&g.deadline){const [y,m]=g.deadline.split('-'),[y2,m2]=today().split('-'),n=Math.max(1,(y-y2)*12+(m-m2));pace=`Guardar ${brl(Math.ceil(left/n))} por mês até ${br(g.deadline)}`}
+  const each=g.shared?members.map(p=>`${esc(p.name)}: ${brl(c.filter(x=>x.user_id===p.user_id).reduce((t,x)=>t+x.amount_cents,0))}`).join(' | '):'';
+  return `<div class="list" style="margin-top:16px;padding:16px" ${peer?'':`data-goal="${g.id}"`}><strong>${esc(g.name)}</strong> <span class="mute">${pct}%</span><div class="bar"><i style="width:${pct}%"></i></div>
+  <p><span class="val">${brl(total)}</span> <span class="mute">de ${brl(g.target_cents)}. ${left?'Faltam '+brl(left):'Meta concluída'}</span></p><small>${pace}</small><small style="display:block">${each}</small>${peer?'':`<button class="go" data-add="${g.id}">Guardar dinheiro</button>`}</div>`;
+}
+const input=(id,label,value='',type='text')=>`<label class="mute" style="display:block;margin-top:12px">${label}<input class="f" id="${id}" type="${type}" value="${esc(value)}" ${type==='money'?'inputmode="decimal"':''}></label>`;
+const money=c=>c?(c/100).toFixed(2).replace('.',','):'';
+function sheet(title,fields,fn,del){
+  submit=fn;target=del;
+  $('f').innerHTML=`<header><h1>${title}</h1><button id="fx">Fechar</button></header>${fields}<div id="ferr" role="alert" style="color:#c0392b"></div><button class="go" id="fsave">Salvar</button>${del?.[1]?'<button class="go alt" id="fdel">Excluir</button>':''}${del?.[2]?'<button class="go alt" id="fundo">Remover meu último aporte</button>':''}`;
+  $('f').showModal();
+}
+async function finish(p){const {error}=await p;if(error){$('ferr').textContent='Não salvou: '+error.message;return false}$('f').close();await load();return true}
+const bad=t=>{$('ferr').textContent=t};
+function ruleForm(r){
+  sheet(r?'Editar conta fixa':'Nova conta fixa',input('rn','Nome',r?.name)+input('rv','Valor',money(r?.amount_cents),'money')+
+  `<label class="mute" style="display:block;margin-top:12px">Repete<select class="f" id="rf">${['mensal','semanal','anual'].map(f=>`<option ${r?.frequency===f?'selected':''}>${f}</option>`).join('')}</select></label>`+
+  input('rs','Primeiro vencimento',r?.start_date??today(),'date')+input('re','Termina em (opcional)',r?.end_date??'','date')+
+  `<label style="display:block;margin-top:12px"><input type="checkbox" id="rp" ${r?.paused?'checked':''}> Pausada</label>`,
+  async()=>{
+    const row={name:$('rn').value.trim(),amount_cents:cents($('rv').value),frequency:$('rf').value,start_date:$('rs').value,end_date:$('re').value||null,paused:$('rp').checked,due_day:Number($('rs').value.slice(8))};
+    if(!row.name||!(row.amount_cents>0)||!row.start_date)return bad('Informe nome, valor e vencimento.');
+    await finish(r?sb.from('recurring_rules').update(row).eq('id',r.id):sb.from('recurring_rules').insert(row));
+  },r&&['recurring_rules',r.id]);
+}
+function goalForm(g){
+  const last=g&&contribs.filter(x=>x.goal_id===g.id&&x.user_id===uid).at(-1)?.id;
+  sheet(g?'Editar meta':'Nova meta',input('gn','Nome',g?.name)+input('gv','Valor total',money(g?.target_cents),'money')+input('gd','Prazo (opcional)',g?.deadline??'','date')+input('gt','Descrição (opcional)',g?.description??'')+
+  (g?'':input('gi','Já tenho guardado (opcional)','','money')+`<label class="mute" style="display:block;margin-top:12px">De quem é<select class="f" id="gs"><option value="">Pessoal</option><option value="1" ${ours?'selected':''}>Do casal</option></select></label>`),
+  async()=>{
+    const row={name:$('gn').value.trim(),target_cents:cents($('gv').value),deadline:$('gd').value||null,description:$('gt').value||null};
+    if(!row.name||!(row.target_cents>0))return bad('Informe nome e valor.');
+    if(g)return finish(sb.from('goals').update(row).eq('id',g.id));
+    row.shared=!!$('gs').value;const first=cents($('gi').value);
+    const {data,error}=await sb.from('goals').insert(row).select().single();
+    if(error)return bad('Não salvou: '+error.message);
+    ours=row.shared;
+    if(first>0)await run(sb.from('contributions').insert({goal_id:data.id,amount_cents:first}));
+    $('f').close();await load();
+  },g&&['goals',g.id,last]);
+}
+function addForm(g){
+  sheet('Guardar em '+esc(g.name),input('av','Valor','','money'),async()=>{
+    const v=cents($('av').value);if(!(v>0))return bad('Informe o valor.');
+    await finish(sb.from('contributions').insert({goal_id:g.id,amount_cents:v}));
+  });
+}
+document.body.insertAdjacentHTML?.('beforeend','<dialog id="f" style="max-height:90vh;overflow:auto"></dialog>');
+
 const views={
 'Início'(){
   const l=mine(month),inc=sum(l,'receita'),out=sum(l,'despesa'),prev=sum(mine(shift(month,-1)),'despesa');
@@ -62,8 +118,22 @@ const views={
   `<h2>Últimos lançamentos</h2>`+list(l.slice(0,4),'Toque em + para registrar.');
 },
 'Movimentações':()=>picker()+`<input class="f" id="q" placeholder="Buscar por nome ou categoria" value="${esc(q)}"><div id="r">${filtered()}</div>`,
-'Contas':()=>'<div class="empty">As contas fixas entram na próxima etapa.</div>',
-'Metas':()=>'<div class="empty">As metas entram depois das contas.</div>',
+'Contas'(){
+  const h=today(),week=new Date(Date.parse(h)+7*864e5).toISOString().slice(0,10);
+  const all=occ.filter(o=>o.owner_id===who()).sort((a,b)=>a.due_date.localeCompare(b.due_date));
+  const name=o=>rules.find(r=>r.id===o.rule_id)?.name??'Conta';
+  const sec=(title,l,empty)=>`<h2>${title}</h2>`+(l.length?`<div class="list">${l.map(o=>`<div class="row" ${peer?'':`data-rule="${o.rule_id}"`}>${badge('Assinaturas')}<div>${esc(name(o))}<small>${br(o.due_date)}, ${brl(o.amount_cents)}</small></div>${peer?'':`<button data-pay="${o.id}">${o.status==='pago'?'Desfazer':'Pagar'}</button>`}</div>`).join('')}</div>`:`<div class="empty">${empty}</div>`);
+  const open_=all.filter(o=>o.status==='pendente'),due=open_.filter(o=>o.due_date.slice(0,7)<=h.slice(0,7));
+  const mineRules=rules.filter(r=>r.owner_id===who());
+  return `<div class="hero"><span class="mute">A pagar até o fim do mês</span><b>${brl(due.reduce((t,o)=>t+o.amount_cents,0))}</b></div>`+
+  sec('Atrasadas',open_.filter(o=>o.due_date<h),'Nada atrasado.')+sec('Próximos 7 dias',open_.filter(o=>o.due_date>=h&&o.due_date<=week),'Nenhuma conta próxima.')+
+  sec('Futuras',open_.filter(o=>o.due_date>week),'Nenhuma conta futura.')+sec('Pagas',all.filter(o=>o.status==='pago'&&o.due_date.startsWith(h.slice(0,7))),'Nenhuma conta paga neste mês.')+
+  `<h2>Minhas contas fixas</h2>`.replace('Minhas',peer?'Suas':'Minhas')+(mineRules.length?`<div class="list">${mineRules.map(r=>`<div class="row" ${peer?'':`data-rule="${r.id}"`}><div>${esc(r.name)}<small>${r.frequency}${r.paused?', pausada':''}</small></div><strong>${brl(r.amount_cents)}</strong></div>`).join('')}</div>`:'<div class="empty">Toque em + para criar uma conta fixa.</div>');
+},
+'Metas'(){
+  const l=goals.filter(g=>ours?g.shared:!g.shared&&g.owner_id===who());
+  return `<div class="seg"><button data-a="eu" class="${ours?'':'on'}">${peer?'Meu par':'Eu'}</button><button data-a="nos" class="${ours?'on':''}">Nós</button></div>`+(l.length?l.map(goalCard).join(''):`<div class="empty" style="margin-top:16px">Nenhuma meta ${ours?'do casal':'pessoal'}.</div>`);
+},
 'Perfil'(){
   const other=members.find(m=>m.user_id!==uid);
   return `<h2>${esc(members.find(m=>m.user_id===uid).name)}</h2>`+
@@ -74,7 +144,8 @@ const views={
 
 function render(){
   document.body.className=(hide?'hide ':'')+(peer?'peer':'');
-  $('nav').hidden=false;$('fab').hidden=peer;
+  $('nav').hidden=false;$('fab').hidden=peer||tab==='Perfil';
+  $('fab').setAttribute?.('aria-label',tab==='Contas'?'Nova conta fixa':tab==='Metas'?'Nova meta':'Novo lançamento');
   $('t').textContent=peer&&tab!=='Perfil'?`${tab} de ${members.find(m=>m.user_id!==uid).name} (leitura)`:tab;
   $('v').innerHTML=views[tab]();
   $('nav').innerHTML=Object.keys(views).map(x=>`<button data-t="${x}" class="${x===tab?'on':''}">${svg(NAV[x])}${x}</button>`).join('');
@@ -109,6 +180,7 @@ async function save(){
 }
 
 const actions={
+  async eu(){ours=false;render()},async nos(){ours=true;render()},
   async entrar(){await run(sb.auth.signInWithPassword({email:$('email').value,password:$('senha').value}));await start()},
   async cadastrar(){const d=await run(sb.auth.signUp({email:$('email').value,password:$('senha').value}));
     if(!d.session)return msg('Confirme o e-mail ou desative a confirmação no Supabase.');await start()},
@@ -122,11 +194,19 @@ const actions={
   async sair(){await sb.auth.signOut();location.reload()}
 };
 document.addEventListener('click',async e=>{
-  const b=e.target.closest('button,[data-id]');if(!b)return;
+  const b=e.target.closest('button,[data-id],[data-rule],[data-goal]');if(!b)return;
   if(b.dataset.a)actions[b.dataset.a]()?.catch?.(()=>{});
   else if(b.dataset.t){tab=b.dataset.t;render()}
   else if(b.dataset.id)open(tx.find(t=>t.id===b.dataset.id));
-  else if(b.id==='fab')open(null);
+  else if(b.id==='fab')tab==='Contas'?ruleForm():tab==='Metas'?goalForm():open(null);
+  else if(b.dataset.pay){const o=occ.find(o=>o.id===b.dataset.pay);b.disabled=true;await run(sb.from('occurrences').update({status:o.status==='pago'?'pendente':'pago'}).eq('id',o.id));await load()}
+  else if(b.dataset.rule)ruleForm(rules.find(r=>r.id===b.dataset.rule));
+  else if(b.dataset.add)addForm(goals.find(g=>g.id===b.dataset.add));
+  else if(b.dataset.goal)goalForm(goals.find(g=>g.id===b.dataset.goal));
+  else if(b.id==='fx')$('f').close();
+  else if(b.id==='fsave'){b.disabled=true;await submit();b.disabled=false}
+  else if(b.id==='fdel'&&confirm('Excluir? Essa ação não pode ser desfeita.'))await finish(sb.from(target[0]).delete().eq('id',target[1]));
+  else if(b.id==='fundo'&&confirm('Remover o seu último aporte nesta meta?'))await finish(sb.from('contributions').delete().eq('id',target[2]));
   else if(b.id==='x')$('d').close();
   else if(b.id==='save')save();
   else if(b.id==='del'&&confirm('Excluir este lançamento?')){

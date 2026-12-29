@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="pt-BR"><head><meta charset="utf-8"><title>Nosso financeiro</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<link rel="stylesheet" href="style.css"></head><body>
+<main><header><h1 id="t">Carregando</h1></header><div id="msg" role="alert"></div><div id="v"></div></main>
+<button class="fab" id="fab" aria-label="Novo lançamento" hidden>+</button><nav id="nav" hidden></nav>
+<dialog id="d"><header><h1 id="h"></h1><button id="x">Fechar</button></header>
+<input id="valor" inputmode="decimal" placeholder="R$ 0,00" aria-label="Valor">
+<input id="desc" placeholder="O que foi? Ex.: lanche" aria-label="Descrição">
+<select id="kind" aria-label="Tipo"><option value="despesa">Despesa</option><option value="receita">Receita</option></select>
+<select id="cat" aria-label="Categoria"></select>
+<input id="data" type="date" aria-label="Data">
+<input id="obs" placeholder="Observações (opcional)" aria-label="Observações">
+<div id="err" role="alert"></div>
+<button class="go" id="save">Salvar</button><button class="go alt" id="del">Excluir</button></dialog>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0/dist/umd/supabase.js"></script>
+<script src="script.js"></script></body></html>
